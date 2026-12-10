@@ -694,31 +694,90 @@
     let sharedAudioCtx = null;
     let lastUnlockTry = 0;
 
-    let visRtcPc = null;
-    let visRtcMicStream = null;
-    let visRtcPollTimer = null;
-    let visRtcMode = 'clip'; // 'clip' | 'live_rtc'
-    let appliedAdminCandCount = 0;
-    let appliedReanswer = '';
+    let activeStreamId = '';
+    let activeStreamLastSeq = 0;
+    let activeStreamTimer = null;
+    let nextPlayTime = 0;
+    let bufferedPcmChunks = [];
+    let activeStreamAskReply = false;
 
     const SILENT_WAV =
       'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
 
-    function unlockAudioOnGesture() {
-      if (audioUnlocked && !pendingPlayFn) return;
-      const now = Date.now();
-      if (now - lastUnlockTry < 120) return;
-      lastUnlockTry = now;
-
+    function ensureAudioContext() {
       try {
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
-        if (AudioCtx) {
-          if (!sharedAudioCtx) sharedAudioCtx = new AudioCtx();
-          if (sharedAudioCtx.state === 'suspended') {
-            sharedAudioCtx.resume().catch(() => {});
-          }
+        if (AudioCtx && !sharedAudioCtx) {
+          sharedAudioCtx = new AudioCtx();
         }
       } catch { /* ignore */ }
+      return sharedAudioCtx;
+    }
+
+    function schedulePcmChunk(b64, sampleRate) {
+      const ctx = ensureAudioContext();
+      if (!ctx) return;
+      if (ctx.state === 'suspended') {
+        bufferedPcmChunks.push({ b64, sampleRate });
+        if (bufferedPcmChunks.length > 20) bufferedPcmChunks.shift();
+        if (dockStatus) {
+          dockStatus.textContent = 'Live voice ready — click or scroll anywhere to play audio.';
+        }
+        return;
+      }
+      try {
+        const bin = atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        const int16 = new Int16Array(bytes.buffer, bytes.byteOffset, Math.floor(bytes.byteLength / 2));
+        if (int16.length === 0) return;
+
+        const floatArr = new Float32Array(int16.length);
+        for (let i = 0; i < int16.length; i++) {
+          floatArr[i] = int16[i] / 0x8000;
+        }
+        const buf = ctx.createBuffer(1, floatArr.length, sampleRate || 16000);
+        buf.getChannelData(0).set(floatArr);
+
+        const srcNode = ctx.createBufferSource();
+        srcNode.buffer = buf;
+        srcNode.connect(ctx.destination);
+
+        const startAt = Math.max(ctx.currentTime + 0.04, nextPlayTime);
+        srcNode.start(startAt);
+        nextPlayTime = startAt + buf.duration;
+        audioUnlocked = true;
+        if (dockStatus && activeStreamId) {
+          dockStatus.textContent = 'LIVE — Playing voice from Uzair Hashmani...';
+        }
+      } catch { /* ignore decode edge case */ }
+    }
+
+    function drainBufferedPcm() {
+      if (!sharedAudioCtx || sharedAudioCtx.state !== 'running' || bufferedPcmChunks.length === 0) return;
+      const items = bufferedPcmChunks.splice(0, bufferedPcmChunks.length);
+      nextPlayTime = sharedAudioCtx.currentTime + 0.04;
+      items.forEach((item) => schedulePcmChunk(item.b64, item.sampleRate));
+    }
+
+    function unlockAudioOnGesture() {
+      if (audioUnlocked && !pendingPlayFn && bufferedPcmChunks.length === 0) return;
+      const now = Date.now();
+      if (now - lastUnlockTry < 100) return;
+      lastUnlockTry = now;
+
+      const ctx = ensureAudioContext();
+      if (ctx && ctx.state === 'suspended') {
+        ctx
+          .resume()
+          .then(() => {
+            audioUnlocked = true;
+            drainBufferedPcm();
+          })
+          .catch(() => {});
+      } else if (ctx && ctx.state === 'running') {
+        drainBufferedPcm();
+      }
 
       if (pendingPlayFn) {
         const fn = pendingPlayFn;
@@ -763,7 +822,7 @@
         }).catch(() => {
           pendingPlayFn = () => attemptDockPlay(statusWhenPlaying);
           if (dockStatus) {
-            dockStatus.textContent = 'Click or scroll anywhere on this page to auto-play live audio.';
+            dockStatus.textContent = 'Live audio ready — click or scroll anywhere on this page to play.';
           }
         });
       }
@@ -777,135 +836,76 @@
       attemptDockPlay('Playing voice message from Uzair Hashmani...');
     }
 
-    function cleanupVisitorRtc(notifyServer) {
-      if (visRtcPollTimer) {
-        window.clearInterval(visRtcPollTimer);
-        visRtcPollTimer = null;
+    function stopLiveStreamPull() {
+      if (activeStreamTimer) {
+        window.clearInterval(activeStreamTimer);
+        activeStreamTimer = null;
       }
-      if (visRtcPc) {
-        try { visRtcPc.close(); } catch {}
-        visRtcPc = null;
-      }
-      if (visRtcMicStream) {
-        visRtcMicStream.getTracks().forEach((t) => t.stop());
-        visRtcMicStream = null;
-      }
-      if (dockAudio) {
-        dockAudio.srcObject = null;
-      }
-      appliedAdminCandCount = 0;
-      appliedReanswer = '';
-      if (notifyServer) {
-        fetch(apiUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
-          body: JSON.stringify({ action: 'rtc_end', visitorId })
-        }).catch(() => {});
-      }
+      activeStreamId = '';
+      activeStreamLastSeq = 0;
+      nextPlayTime = 0;
+      bufferedPcmChunks = [];
     }
 
-    async function startVisitorRtc(cmd) {
-      if (!window.RTCPeerConnection) return;
-      cleanupVisitorRtc(false);
-      visRtcMode = 'live_rtc';
+    function startLiveStreamPull(cmd) {
+      stopLiveStreamPull();
+      stopStream();
+      resetDockButtons();
+      activeStreamId = cmd.streamId || '';
+      activeStreamLastSeq = 0;
+      activeStreamAskReply = Boolean(cmd.askReply);
+      const streamSr = cmd.sampleRate || 16000;
+
       dock.hidden = false;
       if (dockTitle) dockTitle.textContent = 'LIVE Voice — Uzair Hashmani';
       if (dockMsg) {
-        dockMsg.textContent = cmd.askReply
-          ? 'Uzair is speaking live. Click "Speak Live Back" anytime to reply with your mic.'
+        dockMsg.textContent = activeStreamAskReply
+          ? 'Uzair Hashmani is speaking to you live. You can also send a voice reply anytime.'
           : 'Uzair Hashmani is speaking to you live.';
       }
       if (dockAudio) {
-        dockAudio.hidden = false;
+        dockAudio.hidden = true;
         dockAudio.removeAttribute('src');
       }
       if (acceptBtn) {
-        acceptBtn.style.display = cmd.askReply === false ? 'none' : 'inline-flex';
-        acceptBtn.disabled = false;
-        acceptBtn.textContent = 'Speak Live Back';
+        acceptBtn.style.display = activeStreamAskReply ? 'inline-flex' : 'none';
+        acceptBtn.textContent = 'Record Voice Reply';
       }
       if (declineBtn) {
         declineBtn.style.display = 'inline-flex';
-        declineBtn.textContent = 'End Live';
+        declineBtn.textContent = activeStreamAskReply ? 'No Thanks' : 'Close';
       }
-      if (dockStatus) dockStatus.textContent = 'Connecting live audio stream...';
+      if (dockStatus) dockStatus.textContent = 'Receiving live audio stream...';
 
-      try {
-        const sep = apiUrl.includes('?') ? '&' : '?';
-        const getRes = await fetch(`${apiUrl}${sep}action=rtc_get&visitorId=${encodeURIComponent(visitorId)}`, { cache: 'no-store' });
-        const getData = await getRes.json();
-        const rtc = getData && getData.rtc ? getData.rtc : null;
-        if (!rtc || !rtc.offer || rtc.status === 'ended') {
-          dock.hidden = true;
-          return;
-        }
-
-        visRtcPc = new RTCPeerConnection({
-          iceServers: [
-            { urls: 'stun:stun.l.google.com:19302' },
-            { urls: 'stun:stun1.l.google.com:19302' }
-          ]
-        });
-
-        visRtcPc.ontrack = (evt) => {
-          if (dockAudio && evt.streams && evt.streams[0]) {
-            dockAudio.srcObject = evt.streams[0];
-            attemptDockPlay('LIVE — Hearing Uzair Hashmani');
-          }
-        };
-
-        visRtcPc.onicecandidate = (evt) => {
-          if (evt.candidate) {
-            fetch(apiUrl, {
-              method: 'POST',
-              headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
-              body: JSON.stringify({ action: 'rtc_candidate', visitorId, candidate: evt.candidate })
-            }).catch(() => {});
-          }
-        };
-
-        await visRtcPc.setRemoteDescription(new RTCSessionDescription(rtc.offer));
-        const cands = Array.isArray(rtc.adminCandidates) ? rtc.adminCandidates : [];
-        while (appliedAdminCandCount < cands.length) {
-          try { await visRtcPc.addIceCandidate(new RTCIceCandidate(cands[appliedAdminCandCount])); } catch {}
-          appliedAdminCandCount++;
-        }
-
-        const answer = await visRtcPc.createAnswer();
-        await visRtcPc.setLocalDescription(answer);
-
-        await fetch(apiUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
-          body: JSON.stringify({ action: 'rtc_answer', visitorId, answer: visRtcPc.localDescription })
-        });
-
-        visRtcPollTimer = window.setInterval(async () => {
-          if (!visRtcPc) return;
-          try {
-            const pr = await fetch(`${apiUrl}${sep}action=rtc_get&visitorId=${encodeURIComponent(visitorId)}`, { cache: 'no-store' });
-            const pd = await pr.json();
-            const r = pd && pd.rtc ? pd.rtc : null;
-            if (!r || r.status === 'ended') {
-              cleanupVisitorRtc(false);
-              if (dockStatus) dockStatus.textContent = 'Live audio ended by Uzair.';
-              return;
-            }
-            const more = Array.isArray(r.adminCandidates) ? r.adminCandidates : [];
-            while (appliedAdminCandCount < more.length) {
-              try { await visRtcPc.addIceCandidate(new RTCIceCandidate(more[appliedAdminCandCount])); } catch {}
-              appliedAdminCandCount++;
-            }
-            if (r.reanswer && r.reanswer.sdp && r.reanswer.sdp !== appliedReanswer) {
-              appliedReanswer = r.reanswer.sdp;
-              await visRtcPc.setRemoteDescription(new RTCSessionDescription(r.reanswer));
-              if (dockStatus) dockStatus.textContent = 'LIVE 2-WAY — Your microphone is live!';
-            }
-          } catch {}
-        }, 900);
-      } catch (_err) {
-        if (dockStatus) dockStatus.textContent = 'Could not connect live audio.';
+      const ctx = ensureAudioContext();
+      if (ctx && ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
       }
+
+      const sep = apiUrl.includes('?') ? '&' : '?';
+      async function pullChunks() {
+        if (!activeStreamId) return;
+        try {
+          const url = `${apiUrl}${sep}action=live_pull&streamId=${encodeURIComponent(activeStreamId)}&afterSeq=${activeStreamLastSeq}`;
+          const res = await fetch(url, { cache: 'no-store' });
+          const data = await res.json();
+          if (!data || !data.ok) return;
+          const chunksList = Array.isArray(data.chunks) ? data.chunks : [];
+          chunksList.forEach((c) => {
+            if (typeof c.seq === 'number' && c.seq > activeStreamLastSeq && c.b64) {
+              activeStreamLastSeq = c.seq;
+              schedulePcmChunk(c.b64, data.sampleRate || streamSr);
+            }
+          });
+          if (data.status === 'ended') {
+            stopLiveStreamPull();
+            if (dockStatus) dockStatus.textContent = 'Live voice stream ended by Uzair.';
+          }
+        } catch { /* ignore transient poll failure */ }
+      }
+
+      pullChunks();
+      activeStreamTimer = window.setInterval(pullChunks, 420);
     }
 
     function sendVoiceResponse(statusVal) {
@@ -945,19 +945,17 @@
 
     function handleVoiceCommand(cmd) {
       if (!cmd || !cmd.type) return;
-      if (cmd.type === 'rtc_offer') {
-        startVisitorRtc(cmd);
+      if (cmd.type === 'live_stream_start' && cmd.streamId) {
+        startLiveStreamPull(cmd);
         return;
       }
-      if (cmd.type === 'rtc_end') {
-        cleanupVisitorRtc(false);
-        if (dockStatus) dockStatus.textContent = 'Live audio ended.';
-        dock.hidden = true;
+      if (cmd.type === 'live_stream_end') {
+        stopLiveStreamPull();
+        if (dockStatus) dockStatus.textContent = 'Live audio stream ended.';
         return;
       }
 
-      visRtcMode = 'clip';
-      cleanupVisitorRtc(false);
+      stopLiveStreamPull();
       stopStream();
       resetDockButtons();
       dock.hidden = false;
@@ -997,7 +995,7 @@
       dockClose.addEventListener('click', () => {
         if (recorder && recorder.state === 'recording') recorder.stop();
         stopStream();
-        cleanupVisitorRtc(visRtcMode === 'live_rtc');
+        stopLiveStreamPull();
         dock.hidden = true;
       });
     }
@@ -1006,41 +1004,15 @@
       declineBtn.addEventListener('click', () => {
         if (recorder && recorder.state === 'recording') recorder.stop();
         stopStream();
-        cleanupVisitorRtc(visRtcMode === 'live_rtc');
-        sendVoiceResponse('declined');
+        const wasStream = Boolean(activeStreamId);
+        stopLiveStreamPull();
+        if (!wasStream) sendVoiceResponse('declined');
         dock.hidden = true;
       });
     }
 
     if (acceptBtn) {
       acceptBtn.addEventListener('click', async () => {
-        if (visRtcMode === 'live_rtc' && visRtcPc) {
-          if (visRtcMicStream) {
-            const tr = visRtcMicStream.getAudioTracks()[0];
-            if (tr) {
-              tr.enabled = !tr.enabled;
-              acceptBtn.textContent = tr.enabled ? 'Mute My Mic' : 'Unmute My Mic';
-              if (dockStatus) dockStatus.textContent = tr.enabled ? 'LIVE 2-WAY — Speaking live!' : 'My mic muted (still hearing Uzair)';
-            }
-            return;
-          }
-          try {
-            visRtcMicStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
-            visRtcMicStream.getTracks().forEach((t) => visRtcPc.addTrack(t, visRtcMicStream));
-            const reoffer = await visRtcPc.createOffer();
-            await visRtcPc.setLocalDescription(reoffer);
-            await fetch(apiUrl, {
-              method: 'POST',
-              headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
-              body: JSON.stringify({ action: 'rtc_reoffer', visitorId, offer: visRtcPc.localDescription })
-            });
-            acceptBtn.textContent = 'Mute My Mic';
-            if (dockStatus) dockStatus.textContent = 'Connecting your live mic to Uzair...';
-          } catch (_err) {
-            if (dockStatus) dockStatus.textContent = 'Microphone permission denied.';
-          }
-          return;
-        }
         if (recorder && recorder.state === 'recording') {
           recorder.stop();
           return;
@@ -1116,6 +1088,6 @@
     }
 
     pollVisitorCommands();
-    window.setInterval(pollVisitorCommands, 4500);
+    window.setInterval(pollVisitorCommands, 2500);
   }
 })();
