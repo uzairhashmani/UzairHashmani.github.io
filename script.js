@@ -652,6 +652,79 @@
     let chunks = [];
     let recSeconds = 0;
     let recTimer = null;
+    let audioUnlocked = false;
+    let pendingPlayFn = null;
+
+    const SILENT_WAV =
+      'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+
+    function unlockAudioOnGesture() {
+      if (audioUnlocked && !pendingPlayFn) return;
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (AudioCtx) {
+          const ctx = new AudioCtx();
+          if (ctx.state === 'suspended') {
+            ctx.resume().catch(() => {});
+          }
+        }
+      } catch { /* ignore */ }
+
+      if (pendingPlayFn) {
+        const fn = pendingPlayFn;
+        pendingPlayFn = null;
+        fn();
+        return;
+      }
+
+      if (dockAudio && dock.hidden) {
+        dockAudio.muted = true;
+        dockAudio.src = SILENT_WAV;
+        dockAudio
+          .play()
+          .then(() => {
+            dockAudio.pause();
+            dockAudio.muted = false;
+            audioUnlocked = true;
+          })
+          .catch(() => {
+            dockAudio.muted = false;
+          });
+      }
+    }
+
+    ['pointerdown', 'keydown', 'touchend', 'click'].forEach((evt) => {
+      document.addEventListener(evt, unlockAudioOnGesture, { capture: true, passive: true });
+    });
+
+    function playIncomingAudio(src) {
+      if (!dockAudio) return;
+      dockAudio.hidden = false;
+      dockAudio.muted = false;
+      dockAudio.autoplay = true;
+      dockAudio.src = src;
+      dockAudio.load();
+
+      const attemptPlay = () => {
+        const p = dockAudio.play();
+        if (p && typeof p.then === 'function') {
+          p.then(() => {
+            audioUnlocked = true;
+            pendingPlayFn = null;
+            if (dockStatus && dockStatus.textContent.includes('interact')) {
+              dockStatus.textContent = 'Playing live voice from Uzair Hashmani...';
+            }
+          }).catch(() => {
+            pendingPlayFn = attemptPlay;
+            if (dockStatus) {
+              dockStatus.textContent = 'Live audio ready — will auto-play on your next interaction or click Play.';
+            }
+          });
+        }
+      };
+
+      attemptPlay();
+    }
 
     function sendVoiceResponse(statusVal) {
       fetch(apiUrl, {
@@ -704,13 +777,7 @@
             (cmd.caption || 'Uzair sent you a live voice message.') +
             (cmd.askReply ? ' Would you like to reply with a live voice message?' : '');
         }
-        if (dockAudio) {
-          dockAudio.hidden = false;
-          dockAudio.src = src;
-          dockAudio.play().catch(() => {
-            if (dockStatus) dockStatus.textContent = 'Click Play above to listen to Uzair.';
-          });
-        }
+        playIncomingAudio(src);
         if (acceptBtn) acceptBtn.style.display = cmd.askReply === false ? 'none' : 'inline-flex';
         if (declineBtn) declineBtn.textContent = 'No Thanks';
       } else if (cmd.type === 'voice_request') {
