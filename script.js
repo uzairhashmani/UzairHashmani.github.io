@@ -235,11 +235,16 @@
         extra || {}
       )
     );
-    if (navigator.sendBeacon) {
-      navigator.sendBeacon(apiUrl, payload);
-    } else {
-      fetch(apiUrl, { method: 'POST', body: payload, keepalive: true }).catch(() => {});
-    }
+    fetch(apiUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+      body: payload,
+      keepalive: true
+    }).catch(() => {
+      if (navigator.sendBeacon) {
+        navigator.sendBeacon(apiUrl, payload);
+      }
+    });
   }
 
   // Notify Discord once when a new visitor opens the resume website
