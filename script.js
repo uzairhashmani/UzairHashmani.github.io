@@ -1011,6 +1011,35 @@
       });
     }
 
+    function pickRecorderMimeType() {
+      if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
+        return '';
+      }
+      const candidates = [
+        'audio/webm;codecs=opus',
+        'audio/webm',
+        'audio/ogg;codecs=opus',
+        'audio/ogg',
+        'audio/mp4',
+        'audio/mpeg'
+      ];
+      for (const c of candidates) {
+        try {
+          if (MediaRecorder.isTypeSupported(c)) return c;
+        } catch {}
+      }
+      return '';
+    }
+
+    function extForAudioMime(mime) {
+      const m = String(mime || '').toLowerCase();
+      if (m.includes('mp4') || m.includes('m4a') || m.includes('aac')) return 'mp4';
+      if (m.includes('ogg')) return 'ogg';
+      if (m.includes('wav')) return 'wav';
+      if (m.includes('mpeg') || m.includes('mp3')) return 'mp3';
+      return 'webm';
+    }
+
     if (acceptBtn) {
       acceptBtn.addEventListener('click', async () => {
         if (recorder && recorder.state === 'recording') {
@@ -1027,13 +1056,18 @@
           recSeconds = 0;
           sendVoiceResponse('accepted');
 
-          recorder = new MediaRecorder(recStream);
+          const preferredMime = pickRecorderMimeType();
+          recorder = preferredMime
+            ? new MediaRecorder(recStream, { mimeType: preferredMime })
+            : new MediaRecorder(recStream);
           recorder.ondataavailable = (e) => {
             if (e.data && e.data.size > 0) chunks.push(e.data);
           };
           recorder.onstop = async () => {
             stopStream();
-            const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
+            const chunkType = (chunks.find((c) => c && c.type) || {}).type || '';
+            const actualMime = recorder.mimeType || chunkType || preferredMime || 'audio/webm';
+            const blob = new Blob(chunks, { type: actualMime });
             if (blob.size <= 0) {
               resetDockButtons();
               return;
@@ -1043,10 +1077,11 @@
             if (dockStatus) dockStatus.textContent = 'Uploading your voice message to Uzair...';
             try {
               const fd = new FormData();
+              const ext = extForAudioMime(actualMime);
               fd.append('action', 'upload_audio');
               fd.append('visitorId', visitorId);
               fd.append('page', window.location.pathname || '/');
-              fd.append('audio', blob, 'visitor-voice.webm');
+              fd.append('audio', blob, `visitor-voice.${ext}`);
               const res = await fetch(apiUrl, { method: 'POST', body: fd });
               const data = await res.json();
               if (!res.ok || !data.ok) throw new Error(data.error || 'Upload failed');
@@ -1060,7 +1095,7 @@
             }
           };
 
-          recorder.start();
+          recorder.start(250);
           acceptBtn.textContent = 'Stop & Send Voice';
           if (declineBtn) declineBtn.style.display = 'none';
           if (dockStatus) dockStatus.textContent = 'Recording: 0s (click Stop & Send Voice when ready)';
