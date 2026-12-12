@@ -447,6 +447,7 @@
           body: JSON.stringify({
             action: 'chat',
             sessionId,
+            visitorId,
             question: q,
             history,
             visitorName: visitorNameInput ? visitorNameInput.value.trim() : '',
